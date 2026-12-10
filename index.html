@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>Scramjet 3 Alpha — YouTube</title>
+		<meta name="robots" content="noindex" />
+		<style>
+			html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; background: #0f0f0f; color: #fff; }
+			#bar { display: flex; gap: 8px; padding: 8px; background: #212121; align-items: center; }
+			#address { flex: 1; padding: 8px 12px; border-radius: 999px; border: 1px solid #3a3a3a; background: #121212; color: #fff; }
+			button { padding: 8px 14px; border-radius: 999px; border: 0; background: #f1f1f1; color: #0f0f0f; cursor: pointer; }
+			#frame-url { margin: 0; padding: 4px 10px; font-size: 12px; color: #aaa; background: #181818; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+			#sj-frame { border: 0; width: 100%; flex: 1; background: #fff; }
+			#sj-frame-wrapper { display: flex; flex-direction: column; height: calc(100% - 48px); }
+			#sj-error { color: #ff6b6b; padding: 0 10px; font-size: 13px; white-space: pre-wrap; }
+			.home { background: #e0322b; color: #fff; }
+		</style>
+	</head>
+	<body>
+		<form id="sj-form">
+			<div id="bar">
+				<button type="button" id="home" class="home" title="YouTube home">▶ YouTube</button>
+				<input id="address" type="text" placeholder="Search YouTube or paste a URL" value="https://www.youtube.com/" />
+				<button type="submit">Go</button>
+			</div>
+		</form>
+		<p id="sj-error"></p>
+		<div id="sj-frame-wrapper">
+			<p id="frame-url"></p>
+			<iframe id="sj-frame" allow="autoplay; encrypted-media; picture-in-picture; fullscreen"></iframe>
+		</div>
+
+		<!--
+			Scramjet 3 alpha runtime + controller + transport.
+			Served same-origin. NOTE: this file is pure HTML, but it still must be *served*
+			(not file://) because Scramjet needs a service worker + scramjet.wasm, and the
+			proxy needs a Wisp backend. If your "scramjet 3 alpha" browser already provides
+			those, you can drop this file in and it will just work.
+		-->
+		<script src="/scram/scramjet.js"></script>
+		<script src="/controller/controller.api.js"></script>
+		<script src="/clients/libcurl-client.js"></script>
+
+		<script>
+			// ---- pure-HTML Scramjet 3 alpha YouTube browser (no external app JS) ----
+			const form = document.getElementById("sj-form");
+			const address = document.getElementById("address");
+			const frameElement = document.getElementById("sj-frame");
+			const frameUrl = document.getElementById("frame-url");
+			const errorBox = document.getElementById("sj-error");
+			const homeBtn = document.getElementById("home");
+
+			const YOUTUBE_HOME = "https://www.youtube.com/";
+
+			let controller = null;
+			let frame = null;
+
+			function showError(msg) {
+				errorBox.textContent = String(msg);
+			}
+
+			// service worker registration (same flow as @mercuryworkshop/proxy-bootstrap)
+			async function registerSw(path) {
+				// Service workers can ONLY be registered on a secure http(s) origin.
+				// `file://`, `data:`, `blob:`, etc. throw "Script URL's scheme is not 'http' or 'https'".
+				if (!navigator.serviceWorker) {
+					throw new Error("navigator.serviceWorker is unavailable (need a secure http(s) origin, not file://)");
+				}
+				// If our scramjet host already registered/controls a service worker, reuse it.
+				if (navigator.serviceWorker.controller) return navigator.serviceWorker.controller;
+				if (location.protocol !== "http:" && location.protocol !== "https:") {
+					// can't register on this scheme; fall back to an already-active worker if any
+					await navigator.serviceWorker.ready.catch(() => {});
+					if (navigator.serviceWorker.controller) return navigator.serviceWorker.controller;
+					throw new Error("Cannot register a service worker on scheme '" + location.protocol + "'. Serve this file over http(s).");
+				}
+
+				const registration = await navigator.serviceWorker.register(path, {
+					type: "classic",
+					updateViaCache: "none",
+				});
+				await navigator.serviceWorker.ready;
+
+				if (registration.active) return registration.active;
+
+				if (registration.installing) {
+					await new Promise((resolve) => {
+						const sw = registration.installing;
+						if (sw.state === "activated") return resolve();
+						sw.addEventListener("statechange", function onChange() {
+							if (sw.state === "activated") {
+								sw.removeEventListener("statechange", onChange);
+								resolve();
+							}
+						});
+					});
+					return registration.active;
+				}
+
+				if (registration.waiting) {
+					await new Promise((resolve) => {
+						navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), { once: true });
+					});
+					return navigator.serviceWorker.controller;
+				}
+
+				throw new Error("No service worker found in registration");
+			}
+
+			async function init() {
+				if (controller) return;
+
+				const sw = await registerSw("/sw.js");
+
+				// Wisp backend URL (raw TCP/UDP proxy over WebSocket)
+				const wispUrl = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/wisp/`;
+
+				// libcurl transport (UMD global from /clients/libcurl-client.js)
+				const LibcurlCtor = window.LibcurlTransport.LibcurlClient;
+				const transport = new LibcurlCtor({ wisp: wispUrl });
+
+				// Scramjet 3 alpha controller (global $scramjetController)
+				const { Controller, config } = window.$scramjetController;
+				config.injectPath = "/controller/controller.inject.js";
+				config.wasmPath = "/scram/scramjet.wasm";
+				config.scramjetPath = "/scram/scramjet.js";
+
+				controller = new Controller({ serviceworker: sw, transport });
+				frame = controller.createFrame(frameElement);
+			}
+
+			function normalize(url) {
+				url = url.trim();
+				if (!url) return YOUTUBE_HOME;
+				if (!/^https?:\/\//i.test(url)) {
+					if (/^[\w-]+(\.[\w-]+)+/.test(url)) return "https://" + url;
+					return "https://www.youtube.com/results?search_query=" + encodeURIComponent(url);
+				}
+				return url;
+			}
+
+			async function navigate(url) {
+				try {
+					errorBox.textContent = "";
+					await init();
+					url = normalize(url);
+					address.value = url;
+					frameUrl.textContent = url;
+					await frame.go(url);
+				} catch (err) {
+					showError(err && err.message ? err.message : err);
+					console.error(err);
+				}
+			}
+
+			form.addEventListener("submit", (e) => {
+				e.preventDefault();
+				navigate(address.value);
+			});
+
+			homeBtn.addEventListener("click", () => {
+				address.value = YOUTUBE_HOME;
+				navigate(YOUTUBE_HOME);
+			});
+
+			// go straight to YouTube
+			navigate(YOUTUBE_HOME);
+		</script>
+	</body>
+</html>
